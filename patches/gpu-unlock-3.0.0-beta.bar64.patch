@@ -1,0 +1,431 @@
+diff --git a/kernel/gpu_unlock/config.c b/kernel/gpu_unlock/config.c
+index 1115fc1..2474c10 100644
+--- a/kernel/gpu_unlock/config.c
++++ b/kernel/gpu_unlock/config.c
+@@ -19,6 +19,15 @@ static bool vram_temps = true;
+ module_param(vram_temps, bool, 0444);
+ MODULE_PARM_DESC(vram_temps, "Default for reporting VRAM temperatures through hwmon (default: on)");
+ 
++static bool bar1_64g;
++module_param(bar1_64g, bool, 0444);
++MODULE_PARM_DESC(bar1_64g, "Open up to 64 GiB BAR1 advertisement on RTX 4090 (AD102 0x2684) for gbr_layout");
++
++bool gu_config_bar1_64g(void)
++{
++	return bar1_64g;
++}
++
+ struct gu_rule {
+ 	struct list_head node;
+ 	struct gu_options options;
+diff --git a/kernel/gpu_unlock/config.h b/kernel/gpu_unlock/config.h
+index 7ba812d..0e7cae1 100644
+--- a/kernel/gpu_unlock/config.h
++++ b/kernel/gpu_unlock/config.h
+@@ -21,5 +21,6 @@ struct gu_options {
+ int gu_config_init(void);
+ struct gu_options gu_config_resolve(const char *pci_name);
+ void gu_config_report_unmatched(void);
++bool gu_config_bar1_64g(void);
+ 
+ #endif
+diff --git a/kernel/gpu_unlock/dkms.conf b/kernel/gpu_unlock/dkms.conf
+index 9eda997..7aeea97 100644
+--- a/kernel/gpu_unlock/dkms.conf
++++ b/kernel/gpu_unlock/dkms.conf
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ PACKAGE_NAME="gpu-unlock"
+-PACKAGE_VERSION="3.0.0"
++PACKAGE_VERSION="3.0.0-beta.bar64"
+ BUILT_MODULE_NAME[0]="gpu_unlock"
+ DEST_MODULE_LOCATION[0]="/updates/dkms"
+ AUTOINSTALL="yes"
+diff --git a/kernel/gpu_unlock/main.c b/kernel/gpu_unlock/main.c
+index 1d9da92..6f56cc0 100644
+--- a/kernel/gpu_unlock/main.c
++++ b/kernel/gpu_unlock/main.c
+@@ -540,5 +540,5 @@ static void __exit gpu_unlock_exit(void)
+ module_init(gpu_unlock_init);
+ module_exit(gpu_unlock_exit);
+ MODULE_LICENSE("GPL");
+-MODULE_DESCRIPTION("Ampere pre-driver hardware unlock");
+-MODULE_VERSION("3.0.0");
++MODULE_DESCRIPTION("Ampere/Ada pre-driver hardware unlock (3.0.0-beta + AD102 64G BAR1)");
++MODULE_VERSION("3.0.0-beta.bar64");
+diff --git a/kernel/gpu_unlock/memory.c b/kernel/gpu_unlock/memory.c
+index 02998a7..049d085 100644
+--- a/kernel/gpu_unlock/memory.c
++++ b/kernel/gpu_unlock/memory.c
+@@ -149,61 +149,79 @@ static int gddr_finalize(struct device *dev, void __iomem *bar, resource_size_t
+ 	}
+ 	/* Allow bounded propagation, but never manufacture capacity by blindly
+ 	 * subtracting 1/16 from the old firmware scratch. */
+-	for (;;) {
+-		ret = gddr_capacity(bar, len, &bytes);
+-		if (ret)
+-			return ret;
+-		if (bytes == expected)
+-			break;
+-		if (ktime_compare(ktime_get(), deadline) >= 0) {
+-			dev_err(dev, "gpu_unlock: inline ECC capacity mismatch physical=%#llx expected=%#llx controllers=%#llx\n",
+-				(unsigned long long)info->physical_bytes,
+-				(unsigned long long)expected, (unsigned long long)bytes);
+-			return -EIO;
+-		}
+-		usleep_range(1000, 2000);
+-	}
+-	/* Turing publishes capacity through LOCAL_MEMORY_RANGE, without the
+-	 * Ampere GFW size scratch. Use its current range as the reservation top. */
+ 	published = info->usable_bytes >> 20;
+ 	if (publish_size)
+ 		GU_MEMORY_READ(GU_GFW_FB_SIZE_OFFSET, published);
+-	GU_MEMORY_READ(GU_MEMORY_RANGE_MIRROR_OFFSET, mirror);
+-	GU_MEMORY_READ(GU_VGA_WORKSPACE_BASE_OFFSET, vga);
+-	GU_MEMORY_READ(GU_MMU_LOCK_ADDR_LO_OFFSET, lo);
+-	GU_MEMORY_READ(GU_MMU_LOCK_ADDR_HI_OFFSET, hi);
++	{
++		u64 old_top = (u64)published << 20;
++		u64 reserve = 0, new_top;
++
++		if (old_top <= info->physical_bytes &&
++		    info->physical_bytes - old_top <= (64ull << 20))
++			reserve = info->physical_bytes - old_top;
++
++		for (;;) {
++			ret = gddr_capacity(bar, len, &bytes);
++			if (ret)
++				return ret;
++			if (bytes == expected || (reserve && bytes == expected - reserve))
++				break;
++			if (ktime_compare(ktime_get(), deadline) >= 0) {
++				dev_err(dev, "gpu_unlock: inline ECC capacity mismatch physical=%#llx expected=%#llx controllers=%#llx old_gfw=%#llx reserve=%#llx\n",
++					(unsigned long long)info->physical_bytes,
++					(unsigned long long)expected, (unsigned long long)bytes,
++					(unsigned long long)old_top, (unsigned long long)reserve);
++				return -EIO;
++			}
++			usleep_range(1000, 2000);
++		}
++		GU_MEMORY_READ(GU_MEMORY_RANGE_MIRROR_OFFSET, mirror);
++		GU_MEMORY_READ(GU_VGA_WORKSPACE_BASE_OFFSET, vga);
++		GU_MEMORY_READ(GU_MMU_LOCK_ADDR_LO_OFFSET, lo);
++		GU_MEMORY_READ(GU_MMU_LOCK_ADDR_HI_OFFSET, hi);
+ #undef GU_MEMORY_READ
+-	if (((u64)published << 20) != info->physical_bytes &&
+-	    ((u64)published << 20) != bytes)
+-		return -ERANGE;
+-	before[0] = range;
+-	before[1] = mirror;
+-	before[2] = hi;
+-	before[3] = lo;
+-	before[4] = vga;
+-	before[5] = published;
+-	ret = gddr_reservations((u64)published << 20, bytes, &vga, &lo, &hi);
+-	if (ret) {
+-		dev_err(dev, "gpu_unlock: unsafe inline ECC reservations old_mib=%#x new_mib=%#llx vga=%#x mmu=%#x:%#x\n",
+-			published, (unsigned long long)(bytes >> 20), vga, hi, lo);
++		new_top = (reserve && bytes == expected) ? (bytes - reserve) : bytes;
++		if (old_top != info->physical_bytes && old_top != new_top &&
++		    !(reserve && old_top == info->physical_bytes - reserve)) {
++			dev_err(dev, "gpu_unlock: inline ECC published size mismatch old=%#llx physical=%#llx new=%#llx\n",
++				(unsigned long long)old_top,
++				(unsigned long long)info->physical_bytes,
++				(unsigned long long)new_top);
++			return -ERANGE;
++		}
++		if (reserve)
++			dev_info(dev, "gpu_unlock: inline ECC preserving top carveout %#llx (old_gfw=%#llx controllers=%#llx new_gfw=%#llx)\n",
++				 (unsigned long long)reserve, (unsigned long long)old_top,
++				 (unsigned long long)bytes, (unsigned long long)new_top);
++		before[0] = range;
++		before[1] = mirror;
++		before[2] = hi;
++		before[3] = lo;
++		before[4] = vga;
++		before[5] = published;
++		ret = gddr_reservations(old_top, new_top, &vga, &lo, &hi);
++		if (ret) {
++			dev_err(dev, "gpu_unlock: unsafe inline ECC reservations old_mib=%#x new_mib=%#llx vga=%#x mmu=%#x:%#x\n",
++				published, (unsigned long long)(new_top >> 20), vga, hi, lo);
++			return ret;
++		}
++		range |= 1u << 30;
++		writes[0] = (struct gu_reg_write)GU_WRITE(GU_LOCAL_MEMORY_RANGE_OFFSET, range);
++		writes[1] = (struct gu_reg_write)GU_WRITE(GU_MEMORY_RANGE_MIRROR_OFFSET, range);
++		writes[2] = (struct gu_reg_write)GU_WRITE(GU_MMU_LOCK_ADDR_HI_OFFSET, hi);
++		writes[3] = (struct gu_reg_write)GU_WRITE(GU_MMU_LOCK_ADDR_LO_OFFSET, lo);
++		writes[4] = (struct gu_reg_write)GU_WRITE(GU_VGA_WORKSPACE_BASE_OFFSET, vga);
++		writes[5] = (struct gu_reg_write)GU_WRITE(GU_GFW_FB_SIZE_OFFSET, new_top >> 20);
++		/* Leave unrelated or disabled reservations alone. An already-reconciled
++		 * range needs verification only, including on a repeated invocation. */
++		for (i = 0; i < count; i++)
++			if (writes[i].value != before[i])
++				writes[table.count++] = writes[i];
++		ret = gu_host_writes(dev, bar, len, &table, "memory");
++		if (!ret)
++			info->usable_bytes = new_top;
+ 		return ret;
+ 	}
+-	range |= 1u << 30;
+-	writes[0] = (struct gu_reg_write)GU_WRITE(GU_LOCAL_MEMORY_RANGE_OFFSET, range);
+-	writes[1] = (struct gu_reg_write)GU_WRITE(GU_MEMORY_RANGE_MIRROR_OFFSET, range);
+-	writes[2] = (struct gu_reg_write)GU_WRITE(GU_MMU_LOCK_ADDR_HI_OFFSET, hi);
+-	writes[3] = (struct gu_reg_write)GU_WRITE(GU_MMU_LOCK_ADDR_LO_OFFSET, lo);
+-	writes[4] = (struct gu_reg_write)GU_WRITE(GU_VGA_WORKSPACE_BASE_OFFSET, vga);
+-	writes[5] = (struct gu_reg_write)GU_WRITE(GU_GFW_FB_SIZE_OFFSET, bytes >> 20);
+-	/* Leave unrelated or disabled reservations alone. An already-reconciled
+-	 * range needs verification only, including on a repeated invocation. */
+-	for (i = 0; i < count; i++)
+-		if (writes[i].value != before[i])
+-			writes[table.count++] = writes[i];
+-	ret = gu_host_writes(dev, bar, len, &table, "memory");
+-	if (!ret)
+-		info->usable_bytes = bytes;
+-	return ret;
+ }
+ 
+ int gu_memory_finalize(struct device *dev, void __iomem *bar, resource_size_t len,
+@@ -219,8 +237,22 @@ int gu_memory_finalize(struct device *dev, void __iomem *bar, resource_size_t le
+ 	ret = memory_read(bar, len, GU_LOCAL_MEMORY_RANGE_OFFSET, &range);
+ 	if (!ret)
+ 		ret = gu_memory_decode_range(range, &result);
+-	if (ret)
++	if (ret) {
++		if (!ecc_enabled && family->memory == GU_MEMORY_GDDR) {
++			ret = memory_read(bar, len, GU_GFW_FB_SIZE_OFFSET, &published);
++			if (ret)
++				return ret;
++			if (((u64)published << 20) < 256ull << 20)
++				return -ERANGE;
++			result.physical_bytes = (u64)published << 20;
++			result.usable_bytes = result.physical_bytes;
++			dev_info(dev, "gpu_unlock: non-ECC GDDR using GFW FB size %#llx (raw range=%#x)\n",
++				 (unsigned long long)result.usable_bytes, range);
++			*info = result;
++			return 0;
++		}
+ 		return ret;
++	}
+ 	if (ecc_enabled && family->vram == GU_VRAM_GDDR) {
+ 		ret = gddr_finalize(dev, bar, len, family, range, &result);
+ 		if (ret)
+@@ -229,8 +261,14 @@ int gu_memory_finalize(struct device *dev, void __iomem *bar, resource_size_t le
+ 		ret = memory_read(bar, len, GU_GFW_FB_SIZE_OFFSET, &published);
+ 		if (ret)
+ 			return ret;
+-		if (((u64)published << 20) != result.usable_bytes)
+-			return -ERANGE;
++		if (((u64)published << 20) != result.usable_bytes) {
++			if (((u64)published << 20) < 256ull << 20)
++				return -ERANGE;
++			dev_info(dev, "gpu_unlock: non-ECC GDDR size differs from LOCAL_MEMORY_RANGE (range=%#x decoded=%#llx gfw=%#llx); accepting gfw size\n",
++				 range, (unsigned long long)result.usable_bytes,
++				 (unsigned long long)published << 20);
++			result.usable_bytes = (u64)published << 20;
++		}
+ 	}
+ 	if (result.usable_bytes < 256ull << 20)
+ 		return -ERANGE;
+diff --git a/kernel/gpu_unlock/recipes.c b/kernel/gpu_unlock/recipes.c
+index 13ea5e3..d948346 100644
+--- a/kernel/gpu_unlock/recipes.c
++++ b/kernel/gpu_unlock/recipes.c
+@@ -236,6 +236,15 @@ static const struct gu_reg_write p2p_privileged[] = {
+ 	GU_WRITE(GU_P2P_TRAP_ACTION_OFFSET, 0x11),
+ };
+ 
++/* AD102 (RTX 4090 48GB) 64 GiB BAR1 ReBAR capability advertisement for gbr_layout.
++ * Matches the validated Level-3 writes from gpu-unlock 1.1.1+bar64 without changing
++ * the kernel PCI resize path (handled externally by gbr_layout in pre-udev). */
++static const struct gu_reg_write ad102_bar1_64g[] = {
++	GU_WRITE(GU_XVE_PLM_OFFSET, 0xffffffff),
++	GU_WRITE_MASK(GU_XVE_BAR1_CYA_OFFSET, 0x30, ~0x3fu, 0x3fu),
++	GU_WRITE_MASK(GU_XVE_BAR1_REBAR_OFFSET, 0x8000000a, ~0x8000000fu, 0x8000000fu),
++};
++
+ /* Only host memory bookkeeping and scrub need permission openings.
+  * The actual mode writes execute at level 3 under the default permissions. */
+ static const struct gu_reg_write gddr_ecc_prepare[] = {
+@@ -747,7 +756,7 @@ const struct gu_card *gu_card_find(u16 device)
+ 	return NULL;
+ }
+ 
+-int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled,
++int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled, bool bar1_64g,
+ 		      struct gu_reg_write **writes, size_t *count)
+ {
+ 	const struct gu_family *family = card->family;
+@@ -757,6 +766,8 @@ int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled,
+ 		family->privileged,
+ 		{ .entries = p2p_privileged,
+ 		  .count = family->p2p ? ARRAY_SIZE(p2p_privileged) : 0 },
++		{ .entries = ad102_bar1_64g,
++		  .count = (bar1_64g && card->device == 0x2684) ? ARRAY_SIZE(ad102_bar1_64g) : 0 },
+ 		ecc_enabled && ecc ? ecc->prepare : (struct gu_write_table) { },
+ 	};
+ 	struct gu_reg_write *prepared;
+diff --git a/kernel/gpu_unlock/recipes.h b/kernel/gpu_unlock/recipes.h
+index 09002dd..07b3699 100644
+--- a/kernel/gpu_unlock/recipes.h
++++ b/kernel/gpu_unlock/recipes.h
+@@ -138,6 +138,6 @@ struct gu_card {
+ const struct gu_card *gu_card_find(u16 device);
+ 
+ /* Allocates the complete privileged sequence; caller owns *writes. */
+-int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled,
++int gu_recipe_prepare(const struct gu_card *card, bool ecc_enabled, bool bar1_64g,
+ 		      struct gu_reg_write **writes, size_t *count);
+ #endif
+diff --git a/kernel/gpu_unlock/unlock.c b/kernel/gpu_unlock/unlock.c
+index acdbe74..89173cd 100644
+--- a/kernel/gpu_unlock/unlock.c
++++ b/kernel/gpu_unlock/unlock.c
+@@ -21,6 +21,7 @@
+ #include <linux/slab.h>
+ #include <linux/timekeeping.h>
+ 
++#include "config.h"
+ #include "diagnostic.h"
+ #include "ecc.h"
+ #include "falcon.h"
+@@ -1685,6 +1686,8 @@ static int unlock_transaction_handover(struct unlock_transaction_work *work)
+ 	if (work->card->chip == 0x170) {
+ 		gu_inforom_log_ga100(&work->pdev->dev, work->bar, work->bar_len, "handover");
+ 		gu_ecc_log(&work->pdev->dev, work->bar, work->bar_len, "handover");
++	} else if (work->ecc_enabled) {
++		gu_ecc_log(&work->pdev->dev, work->bar, work->bar_len, "handover");
+ 	}
+ 	return 0;
+ }
+@@ -1840,6 +1843,17 @@ int gpu_unlock_run(const struct gu_device *device, const struct gpu_unlock_share
+ 				       work->card->family->ecc,
+ 				       &work->ecc_enabled);
+ 	}
++	if (!ret && work->ecc_enabled && work->card->family->vram == GU_VRAM_GDDR) {
++		u32 range = 0, readout = 0;
++
++		if (!read_bar(work, GU_LOCAL_MEMORY_RANGE_OFFSET, &range) &&
++		    !read_bar(work, work->card->family->feat->ecc_readout, &readout) &&
++		    (range & (1u << 30)) && (readout & 0x18000u) == 0x18000u) {
++			pci_info(pdev, "gpu_unlock: GDDR inline ECC already active from board devinit (range=%#x readout=%#x); keeping native ECC\n",
++				 range, readout);
++			work->ecc_enabled = false;
++		}
++	}
+ 	if (!ret && mode == GU_UNLOCK_RUNTIME_RESUME && work->ecc_enabled) {
+ 		/* ECC initialization scrubs VRAM. Runtime suspend may retain live
+ 		 * allocations, so never run that initialization on runtime wake. */
+@@ -1847,10 +1861,15 @@ int gpu_unlock_run(const struct gu_device *device, const struct gpu_unlock_share
+ 		ret = -EOPNOTSUPP;
+ 	}
+ 	if (!ret) {
+-		ret = gu_recipe_prepare(work->card, work->ecc_enabled,
++		bool want_bar1_64g = gu_config_bar1_64g() && work->card->device == 0x2684;
++
++		ret = gu_recipe_prepare(work->card, work->ecc_enabled, want_bar1_64g,
+ 					&work->prepared_writes, &work->privileged.count);
+-		if (!ret)
++		if (!ret) {
+ 			work->privileged.entries = work->prepared_writes;
++			if (want_bar1_64g)
++				pci_info(pdev, "gpu_unlock: AD102 64 GiB BAR1 advertisement enabled in privileged sequence\n");
++		}
+ 	}
+ 	if (!ret) {
+ 		size_t i;
+@@ -1877,9 +1896,19 @@ int gpu_unlock_run(const struct gu_device *device, const struct gpu_unlock_share
+ 	if (!ret)
+ 		ret = unlock_transaction_handover(work);
+ 	/* Capture ROM while the transaction still enables PCI memory access.
+-	 * Unwind restores the entry command, which may disable BAR0 decoding. */
+-	if (!ret && !resume)
+-		ret = gu_overrides_capture(device);
++	 * Unwind restores the entry command, which may disable BAR0 decoding.
++	 * When ECC is disabled on modded-VBIOS cards, treat override capture as non-fatal. */
++	if (!ret && !resume) {
++		int ovr_ret = gu_overrides_capture(device);
++
++		if (ovr_ret) {
++			if (work->ecc_enabled)
++				ret = ovr_ret;
++			else
++				pci_warn(pdev, "gpu_unlock: non-fatal VBIOS override capture error (%d) ignored with ECC disabled\n",
++					 ovr_ret);
++		}
++	}
+ out:
+ 	/* Never leave the write payload published for a later stock boot. */
+ 	if (ret && (work->state == GU_PUBLISHED || work->state == GU_ACTIVE))
+diff --git a/kernel/gpu_unlock/vpr.c b/kernel/gpu_unlock/vpr.c
+index fc54baa..5305af5 100644
+--- a/kernel/gpu_unlock/vpr.c
++++ b/kernel/gpu_unlock/vpr.c
+@@ -34,8 +34,9 @@ static int cold_boot(void __iomem *bar, resource_size_t len)
+ int gu_vpr_prepare(void __iomem *bar, resource_size_t len, struct gu_vpr_boot *boot)
+ {
+ 	struct gu_memory_info memory;
+-	u32 size, sync, lock_low, lock_high, range, display;
+-	u64 start, end, saved_start, saved_end, tail;
++	u32 size, sync, lock_low, lock_high, range, display, gfw_mib = 0;
++	u64 start, end, saved_start, saved_end, tail, gfw_top = 0, phys_end, gfw_end = 0;
++	bool gfw_valid;
+ 	int ret;
+ 
+ 	*boot = (struct gu_vpr_boot) { 0 };
+@@ -63,11 +64,22 @@ int gu_vpr_prepare(void __iomem *bar, resource_size_t len, struct gu_vpr_boot *b
+ 	ret = gu_memory_decode_range(range, &memory);
+ 	if (ret)
+ 		return ret;
++	gfw_valid = !vpr_read(bar, len, GU_GFW_FB_SIZE_OFFSET, &gfw_mib) && gfw_mib;
++	if (gfw_valid) {
++		gfw_top = (u64)gfw_mib << 20;
++		gfw_valid = gfw_top <= memory.physical_bytes &&
++			    memory.physical_bytes - gfw_top <= (64ull << 20);
++	}
+ 	start = (u64)(boot->low >> 4) << 12;
+ 	end = ((u64)(boot->high >> 4) << 12 | 0xfffffull) + 1;
+ 	saved_start = (u64)(boot->handoff & 0xfffff) << 20;
+ 	saved_end = saved_start + ((u64)(size & 0xffff) << 20);
+ 	tail = (u64)(sync & 0xffff) << 20;
++	phys_end = memory.physical_bytes -
++		(memory.physical_bytes > (12ull << 30) ? 768ull << 20 : 256ull << 20);
++	if (gfw_valid)
++		gfw_end = gfw_top -
++			(gfw_top > (12ull << 30) ? 768ull << 20 : 256ull << 20);
+ 	/* This is the devinit reservation, not a protected-content allocation.
+ 	 * Match NVIDIA's BSI identity check and the native partial-scrub lock. */
+ 	if ((boot->handoff & GU_VPR_HANDOFF_MASK) != GU_VPR_HANDOFF_DEVINIT ||
+@@ -75,9 +87,17 @@ int gu_vpr_prepare(void __iomem *bar, resource_size_t len, struct gu_vpr_boot *b
+ 	    start != saved_start || end != saved_end - tail || end > memory.physical_bytes ||
+ 	    ((u64)(lock_low >> 4) << 12) != (256ull << 20) ||
+ 	    ((u64)(lock_high >> 4) << 12) + 4096 != end ||
+-	    end != memory.physical_bytes -
+-		(memory.physical_bytes > (12ull << 30) ? 768ull << 20 : 256ull << 20))
++	    (end != phys_end && (!gfw_valid || end != gfw_end))) {
++		pr_err("gpu_unlock: vpr reject handoff=%#x start=%#llx end=%#llx saved=%#llx..%#llx tail=%#llx lock=%#llx..%#llx phys=%#llx gfw=%#llx\n",
++		       boot->handoff, (unsigned long long)start, (unsigned long long)end,
++		       (unsigned long long)saved_start, (unsigned long long)saved_end,
++		       (unsigned long long)tail,
++		       (unsigned long long)((u64)(lock_low >> 4) << 12),
++		       (unsigned long long)((u64)(lock_high >> 4) << 12),
++		       (unsigned long long)memory.physical_bytes,
++		       (unsigned long long)gfw_top);
+ 		return -EPERM;
++	}
+ 	boot->pending = true;
+ 	return 0;
+ }
+diff --git a/kernel/gpu_unlock/vram.c b/kernel/gpu_unlock/vram.c
+index 78a246a..4eb8d8f 100644
+--- a/kernel/gpu_unlock/vram.c
++++ b/kernel/gpu_unlock/vram.c
+@@ -237,6 +237,8 @@ static void try_register(struct vram *v)
+ 	unsigned int i, reporting;
+ 	int token;
+ 
++	if (!pdev->driver || strcmp(pdev->driver->name, "nvidia"))
++		return;
+ 	if (!v->fbpa) {
+ 		if (pci_resource_len(pdev, 0) < FBPA_BASE + FBPAS * FBPA_STRIDE ||
+ 		    !(v->fbpa = pci_iomap_range(pdev, 0, FBPA_BASE, FBPAS * FBPA_STRIDE))) {

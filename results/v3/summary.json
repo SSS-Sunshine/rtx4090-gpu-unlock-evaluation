@@ -1,0 +1,84 @@
+{
+  "release": "v3.0.0-beta",
+  "date": "2026-12-26",
+  "upstream_baseline": {
+    "repository": "https://github.com/Zagitta/gpu-unlock",
+    "branch": "3.0.0-beta",
+    "commit": "9c121fc",
+    "commit_date": "2026-12-02",
+    "checked_up_to_date_on": "2026-12-26"
+  },
+  "patch_file": "patches/gpu-unlock-3.0.0-beta.bar64.patch",
+  "host_stack": {
+    "gpus": "8x modified RTX 4090 48GB (10de:2684)",
+    "kernels_verified": ["7.0.0-48-generic", "7.0.0-56-generic"],
+    "stock_nvidia_drivers_verified": ["595.99.02", "595.112.07"],
+    "driver_patch_required": false,
+    "bar1_gib_per_gpu": 64,
+    "native_p2p_matrix": "8x8 all OK (SYS PRI Trap #30)",
+    "rdma_peermem": "DOCA-OFED nvidia-peermem + mlx5_ib verified",
+    "vram_hwmon_channels": 192
+  },
+  "v2_vs_v3_ab_pytorch_cu132": {
+    "fp16_fp32_4096_tflops": {"v2_patched_driver": 147.97, "v3_stock_driver": 148.42},
+    "bf16_fp32_8192_tflops": {"v2_patched_driver": 188.64, "v3_stock_driver": 191.46},
+    "tf32_8192_tflops": {"v2_patched_driver": 140.01, "v3_stock_driver": 138.29},
+    "p2p_intra_numa_512m_gbps": {"v2_patched_driver": 24.34, "v3_stock_driver": 24.45},
+    "p2p_cross_numa_512m_gbps": {"v2_patched_driver": 20.68, "v3_stock_driver": 21.03},
+    "nccl_6gpu_allreduce_64m_bus_gbps": {"v2_patched_driver": 9.25, "v3_stock_driver": 9.46},
+    "nccl_6gpu_allreduce_256m_bus_gbps": {"v2_patched_driver": 9.47, "v3_stock_driver": 9.47}
+  },
+  "inline_ecc_5in1_verification": {
+    "usable_vram_mib": {"ecc_off": 49140, "ecc_on": 46068, "delta_mib": -3072},
+    "d2d_bandwidth_gbps": {"ecc_off": 919.6, "ecc_on": 797.6},
+    "bf16_fp32_8192_cu132_tflops": {"ecc_off": 191.5, "ecc_on": 186.6},
+    "fp16_fp32_8192_cu132_tflops": {"ecc_off": 172.9, "ecc_on": 176.5},
+    "p2p_with_non_ecc_peers": "8x8 all OK (24.36 intra-NUMA / 20.97 cross-NUMA GB/s)",
+    "bar1_mib": 65536,
+    "memory_flip_check_43gib": "PASS (SBE=0, DBE=0, remapped_rows=0)"
+  },
+  "cublas_cliff_8192_f_linear_tflops": {
+    "cliff_boundary": "12.2.1 -> 12.2.4 (CUDA 12.2 Update 1)",
+    "pre_cliff_kernel": "cutlass_80_tensorop_bf16_s16816gemm_256x128",
+    "post_cliff_kernel": "ampere_bf16_s1688gemm_bf16_64x128_sliced1x2",
+    "versions": [
+      {"cublas": "11.11.3", "cuda": "11.8", "fp16_fp32": 273.3, "bf16_fp32": 294.8, "tf32": 134.2},
+      {"cublas": "12.1.3", "cuda": "12.1", "fp16_fp32": 279.5, "bf16_fp32": 298.9, "tf32": 137.9},
+      {"cublas": "12.2.1", "cuda": "12.2.0", "fp16_fp32": null, "bf16_fp32": 283.5, "tf32": null},
+      {"cublas": "12.2.4", "cuda": "12.2.1", "fp16_fp32": null, "bf16_fp32": 190.9, "tf32": null},
+      {"cublas": "12.6.4", "cuda": "12.6", "fp16_fp32": 175.2, "bf16_fp32": 185.6, "tf32": 136.8},
+      {"cublas": "12.9.3", "cuda": "12.9", "fp16_fp32": 177.1, "bf16_fp32": 187.0, "tf32": 137.9},
+      {"cublas": "13.0.2", "cuda": "13.0", "fp16_fp32": 176.2, "bf16_fp32": 185.4, "tf32": 136.8},
+      {"cublas": "13.2.2", "cuda": "13.2", "fp16_fp32": 173.9, "bf16_fp32": 188.2, "tf32": 133.7},
+      {"cublas": "13.11.0", "cuda": "13.5-era", "fp16_fp32": 174.1, "bf16_fp32": 186.4, "tf32": 138.3}
+    ],
+    "vlm_vla_4096tok_step_ms": {
+      "cu130_eager": 16.02,
+      "cu130_default_compile": 15.67,
+      "cu130_compile_triton": 11.64,
+      "cu126_preload_cublas1213_eager": 11.00,
+      "cu126_preload_cublas1213_default_compile": 10.92
+    },
+    "full_transformer_layer_4096tok_ms": {
+      "cu130_eager": 38.59,
+      "cu126_preload_cublas1213_eager": 27.86,
+      "cu130_compile_triton": 24.85,
+      "cu126_preload_cublas1213_default_compile": 23.20
+    },
+    "fp8_scaled_mm_4096_tflops": {
+      "cu130_eager": 376.31,
+      "cu126_preload_cublas1213_eager": 483.55,
+      "cu130_compile_triton": 532.93
+    }
+  },
+  "kvm_vfio_4x48gb_passthrough": {
+    "guest_gpus": 4,
+    "guest_vram_mib_per_gpu": 49140,
+    "guest_bar1_gib_per_gpu": 64,
+    "guest_driver": "stock nvidia-driver-595-open (595.112.07)",
+    "guest_cublas1213_bf16_tflops": 283.7,
+    "guest_cublas1213_fp16_tflops": 275.2,
+    "guest_cublas1213_fp8_tflops": 388.8,
+    "guest_p2p": "CNS (falls back to host-memory copy at ~21 GB/s)"
+  }
+}

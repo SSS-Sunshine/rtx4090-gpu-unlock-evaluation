@@ -1,20 +1,38 @@
-# RTX 4090 48GB Unified Tensor Unlock + Dynamic BAR1 P2P Evaluation
+# RTX 4090 48GB Unified Tensor Unlock + Native P2P Evaluation (`v3.0.0-beta`)
 
-Reproducible measurements from one four-GPU modified RTX 4090 48GB server.
-This repository now evaluates the complete stack:
+Reproducible measurements from modified RTX 4090 48GB servers (4-GPU v1/v2
+host and 8-GPU dual-EPYC v3 host). This repository now evaluates the complete
+stack across three generations:
 
-1. Ada Tensor issue-rate unlock with
-   [`gpu-unlock-ada`](https://github.com/JustAResearcher/gpu-unlock-ada).
-2. PCIe peer access for 48GB framebuffer / 32GB BAR1 cards using a dynamic,
-   per-allocation BAR1 driver path derived from community open-kernel-module work.
-3. NCCL transport, real Qwen workloads, correctness boundaries, boot recovery,
-   and a DKMS-based kernel-update lifecycle.
+1. **v3 (`3.0.0-beta.bar64`, current — 2026-12-26)**:
+   [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock) branch
+   `3.0.0-beta` (`9c121fc`) + [`patches/gpu-unlock-3.0.0-beta.bar64.patch`](patches/gpu-unlock-3.0.0-beta.bar64.patch)
+   running on **unmodified stock `nvidia-open` (`595.99.02` → `595.112.07`)**
+   with native SYS PRI Trap #30 P2P Mailbox (8×8 all `OK`), 64 GiB BAR1,
+   native hardware inline GDDR6X ECC, 192× per-chip GDDR6X `hwmon` thermal
+   telemetry, DOCA-OFED `nvidia-peermem`, an 18-version `cuBLAS` dispatch-cliff
+   study (`11.11.3` → `13.11.0`), and 4×48 GB KVM/VFIO GPU passthrough.
+   See **[Release v3.0.0-beta Notes](docs/RELEASE_V3.md)** and
+   [`results/v3/summary.json`](results/v3/summary.json).
+2. **v2 (retained)**: Ada Tensor unlock (`1.1.1`) + patched dynamic-BAR1
+   `nvidia-open-p2p` (`595.99.02-p2p3`), 180-case P2P correctness matrix, NCCL
+   and Qwen workloads.
+3. **v1 (retained)**: Initial Ada Tensor issue-rate unlock evaluation.
 
 The published files are sanitized. API credentials, passwords, server addresses,
 host names, filesystem UUIDs, full GPU UUIDs, machine serial numbers, model
 weights, firmware binaries, and private prompts are excluded.
 
-## Result at a glance
+## v3 Highlights at a glance (8×48 GB RTX 4090 + stock `nvidia-open 595.112.07`)
+
+| Finding / Layer | Baseline / Control | v3 Result | Notes |
+| --- | ---: | ---: | --- |
+| Driver patching required for 8×8 P2P | Patched `nvidia-open-p2p` (v2) | **None (stock `595.99.02` & `595.112.07`)** | Native `3.0.0-beta` P2P Mailbox (`24.45` intra / `21.03` cross-NUMA GB/s) |
+| 5-in-1 Hardware Inline GDDR6X ECC | `49,140 MiB` (ECC Off) | **`46,068 MiB` + 64G BAR1 + 8×8 P2P + Tensor** | 43.0 GiB flip-check PASS (`0` SBE/DBE); `-13.3%` D2D BW |
+| `cuBLAS` dispatch cliff (`12.2.1` → `12.2.4`–`13.11.0`) | `185–191 TFLOPS` (`s1688 64×128`) | **`299.69 TFLOPS` (+58.8%)** via `12.1.3` preload | Full Transformer layer `+66.3%` (`38.59 → 23.20 ms`) with default `torch.compile` |
+| KVM/VFIO 4×48 GB GPU passthrough | Host-only unlock | **4× `49,140 MiB` + 64G BAR1 + `283.7 TF` BF16** | Unlocked pre-VFIO in host initramfs; guest P2P falls back (`CNS`, ~21 GB/s) |
+
+## v1 / v2 Result at a glance (4×48 GB RTX 4090)
 
 | Layer | Baseline | Optimized | Result |
 |---|---:|---:|---:|
