@@ -166,15 +166,18 @@ BF16/FP32 stress pass without Xid, PCIe replay, thermal, or numerical failures.
 
 ## Repository layout
 
+- `results/v3/` — sanitized v3.0.0-beta summary (`summary.json`) covering stock `nvidia-open 595.112.07` P2P, inline ECC, `cuBLAS` dispatch cliff, and KVM/VFIO passthrough.
 - `results/v2/` — sanitized dynamic-P2P, NCCL, Qwen, and lifecycle evidence.
 - `results/v2/summary.json` — generated unified machine-readable summary.
-- `patches/` — matching-version tracked-source driver patch; no binaries.
+- `patches/` — matching-version tracked-source driver & `gpu-unlock` patches; no binaries.
 - `scripts/` — reproducible compute, communication, model, and analysis tools.
+- `docs/RELEASE_V3.md` — v3.0.0-beta release notes and 8-GPU evaluation report.
 - `docs/UNIFIED_RESULTS.md` — detailed result interpretation.
 - `docs/DYNAMIC_BAR1_P2P.md` — design, correctness, and limitations.
 - `docs/UPDATE_AND_ROLLBACK.md` — DKMS, paired updates, boot entries, and recovery.
 - `docs/METHODOLOGY.md` — test definitions and comparison boundaries.
 - `manifests/SHA256SUMS` — hashes for every published result, script, patch, and document.
+- `LICENSE` — MIT License for repository scripts, documentation, and sanitized benchmark data.
 
 ## Safety and scope
 
@@ -184,3 +187,12 @@ stock rescue path and validate owner-side data, allocation-above-BAR1 behavior,
 NCCL correctness, module provenance, and kernel errors. Results do not establish
 lifetime reliability or transfer automatically to another board, BIOS, kernel,
 driver, or topology.
+
+## License
+
+Original scripts, documentation, and sanitized measurement data in this
+repository are released under the [MIT License](LICENSE). Third-party files
+under `third_party/` (see `third_party/README.md`) and upstream-derived patches
+under `patches/` (including `patches/gpu-unlock-3.0.0-beta.bar64.patch`,
+GPL-2.0-only matching `Zagitta/gpu-unlock`) retain their respective upstream
+licenses.
